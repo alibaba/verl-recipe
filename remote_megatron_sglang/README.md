@@ -21,6 +21,30 @@ rationale behind each decision.
 > changes beyond that. Cluster/version-specific spots are still marked
 > `# VALIDATE`.
 
+## External Agent integration
+
+External Agent tasks use the shared
+[`recoverable_rl_remote_agent`](../recoverable_rl/README.md) implementation.
+Install `recipe/recoverable_rl` on the driver and workers, configure Harbor Server,
+and prepare parquet rows with `extra_info.task_id` / `extra_info.task_path`.
+
+- `train_recoverable_remote.sh`: external Megatron + external SGLang, using
+  `recoverable_rl.agent_train` and this recipe's CPU-only V1 trainer.
+- `train_recoverable_ack_external.sh`: FSDP inside verl + external SGLang,
+  `WEIGHT_SYNC=nccl|mooncake`; requires the corresponding core external-SGLang
+  integration. The old standalone Agent proxy is replaced by per-attempt gateways.
+
+Both scripts preserve this recipe's engine/weight-sync ownership. Automatic
+managed-vLLM recovery is not enabled for these external engines. See the
+[migration guide](../recoverable_rl/MIGRATION.md) for Server, Sandbox and gateway
+settings. Historical engine runbook results below predate this consolidation;
+they are not new end-to-end acceptance results for the shared AgentLoop.
+
+Use dedicated external engines controlled by this driver. The proxy drains active
+model calls before weight installation, publishes the version after successful
+installation, and then resumes admission. An update failure leaves admission
+paused. Direct clients or another weight writer bypass this coordination.
+
 ## Architecture
 
 ```
@@ -50,7 +74,7 @@ MegatronSGLangBackend (adapter)
 | `config/megatron_sglang.yaml` | Backend Hydra config. |
 | `k8s/` | `pytorchjob-megatron.yaml`, `rbg-sglang.yaml`, `sglang-external*.yaml`. |
 | `test/` | Registry + protocol + backend tests; `test/external_sglang/` holds the external-SGLang validation suite (2×TP4 / PD-disagg / NCCL-HTTP / benchmarks). |
-| `train_agentic_ack_external.sh` / `train_gsm8k_external.sh` | External-SGLang training drivers (agentic + one-step-off-policy). |
+| `train_recoverable_ack_external.sh` / `train_gsm8k_external.sh` | External-SGLang training drivers (agentic + one-step-off-policy). |
 
 ## V1 integration (how it actually runs)
 
@@ -486,8 +510,8 @@ Related assets (moved from `recipe/external_sglang`):
 - Docs: `docs/external-engine-comparison.md`, `docs/autoscaling-patent-design.md`.
 - Deployment: `k8s/sglang-external.yaml` (1 pod), `sglang-external-8gpu.yaml`,
   `sglang-2pod-tp4.yaml`.
-- Drivers: `train_agentic_ack_external.sh` (mooncake|nccl switch over
-  `recipe/agentic/train_agentic_disagg.sh`), `train_gsm8k_external.sh`.
+- Drivers: `train_recoverable_ack_external.sh` (mooncake|nccl switch over
+  `recoverable_rl.agent_train`), `train_gsm8k_external.sh`.
 
 ## Issues found & fixed during e2e validation
 

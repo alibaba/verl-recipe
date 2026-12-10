@@ -223,6 +223,20 @@ class RemoteMegatronSGLangTrainer(PPOTrainerSync):
     # Lifecycle
     # ------------------------------------------------------------------ #
 
+    def _sync_external_weights(self, update):
+        handles = self.llm_server_manager.server_handles
+        ray.get([handle.pause_for_weight_update.remote() for handle in handles])
+        update()
+        # An exception above leaves admission paused; partial installs are never served.
+        ray.get([handle.set_global_steps.remote(self.global_steps) for handle in handles])
+        ray.get([handle.resume_after_weight_update.remote() for handle in handles])
+
+    def on_init_end(self):
+        self._sync_external_weights(super().on_init_end)
+
+    def on_step_end(self):
+        self._sync_external_weights(super().on_step_end)
+
     def on_train_end(self):
         super().on_train_end()
         backend = getattr(self, "backend", None)

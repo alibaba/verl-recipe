@@ -107,3 +107,144 @@ def test_single_forwarder_assert(monkeypatch):
     # This exercises RemoteBackendTrainer._enforce_single_forwarder_if_required
     # against a stub backend; it needs the verl trainer import chain (ray).
     pytest.skip("run in the verl CI image; requires the full trainer import chain")
+
+
+@pytest.mark.asyncio
+async def test_external_checkpoint_manager_uses_native_actor_worker_group(monkeypatch):
+    from types import SimpleNamespace
+
+    import ray
+    from recipe.remote_megatron_sglang.checkpoint_engine import ExternalSGLangCheckpointManager
+
+    calls, waits, events = [], [], []
+
+    def update(**kwargs):
+        calls.append(kwargs)
+        return ["weight-install-ack"]
+
+    manager = ExternalSGLangCheckpointManager.__new__(ExternalSGLangCheckpointManager)
+    manager.actor_wg = SimpleNamespace(update_weights=update)
+    manager.backend = "external_sglang_nccl"
+
+    async def publish(version):
+        events.append(("publish", version))
+
+    async def pause():
+        events.append(("pause",))
+
+    async def resume():
+        events.append(("resume",))
+
+    def acknowledge(refs):
+        waits.append(refs)
+        events.append(("installed", 7))
+
+    handle = SimpleNamespace(
+        set_global_steps=SimpleNamespace(remote=publish),
+        pause_for_weight_update=SimpleNamespace(remote=pause),
+        resume_after_weight_update=SimpleNamespace(remote=resume),
+    )
+    manager.replicas = [SimpleNamespace(servers=[handle])]
+    monkeypatch.setattr(ray, "get", acknowledge)
+    await manager.update_weights(global_steps=7)
+    assert calls == [{"global_steps": 7, "mode": "external_sglang_nccl"}]
+    assert waits == [["weight-install-ack"]]
+    assert events == [("pause",), ("installed", 7), ("publish", 7), ("resume",)]
+
+
+@pytest.mark.asyncio
+async def test_external_proxy_preserves_version_range_and_raw_behavior_tokens(monkeypatch):
+    import httpx
+    from recipe.remote_megatron_sglang.rollout_replica import ExternalSGLangProxyServer
+
+    server = ExternalSGLangProxyServer("http://sglang", response_length=20, max_model_len=100)
+    server.global_steps = 3
+
+    async def response(request):
+        server.global_steps = 4
+        return httpx.Response(
+            200,
+            json={
+                "output_ids": [11, 12],
+                "meta_info": {"finish_reason": "stop", "output_token_logprobs": [[-0.1, 11], [-0.2, 12]]},
+            },
+        )
+
+    monkeypatch.setattr(server, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(response)))
+    output = await server.generate([1, 2], {"max_tokens": 20, "logprobs": True}, "attempt")
+    assert output.token_ids == [11, 12] and output.log_probs == [-0.1, -0.2]
+    assert output.extra_fields == {"global_steps": 4, "min_global_steps": 3, "max_global_steps": 4}
+
+
+@pytest.mark.asyncio
+async def test_external_proxy_drains_active_calls_and_holds_new_calls_during_install(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from recipe.remote_megatron_sglang.rollout_replica import ExternalSGLangProxyServer
+
+    server = ExternalSGLangProxyServer("http://sglang", response_length=20, max_model_len=100)
+    server.global_steps = 3
+    first_started, finish_first = asyncio.Event(), asyncio.Event()
+    entered = []
+
+    async def generate(label):
+        entered.append(label)
+        if label == "first":
+            first_started.set()
+            await finish_first.wait()
+        return SimpleNamespace(version=server.global_steps)
+
+    monkeypatch.setattr(server, "_generate", generate)
+    async with asyncio.timeout(3):
+        first = asyncio.create_task(server.generate("first"))
+        await first_started.wait()
+        pause = asyncio.create_task(server.pause_for_weight_update())
+        while not server._paused:
+            await asyncio.sleep(0)
+        second = asyncio.create_task(server.generate("second"))
+        await asyncio.sleep(0)
+        assert entered == ["first"] and not pause.done()
+        finish_first.set()
+        assert (await first).version == 3
+        await pause
+        assert not second.done()
+        await server.set_global_steps(4)
+        await server.resume_after_weight_update()
+        assert (await second).version == 4
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_remote_trainer_publishes_version_and_resumes_only_after_install(monkeypatch, failed):
+    from types import SimpleNamespace
+
+    import ray
+    from recipe.remote_megatron_sglang.v1_trainer import RemoteMegatronSGLangTrainer
+
+    events = []
+
+    def method(name):
+        return SimpleNamespace(remote=lambda *args: events.append((name, *args)))
+
+    handle = SimpleNamespace(
+        pause_for_weight_update=method("pause"),
+        set_global_steps=method("publish"),
+        resume_after_weight_update=method("resume"),
+    )
+    trainer = RemoteMegatronSGLangTrainer.__new__(RemoteMegatronSGLangTrainer)
+    trainer.llm_server_manager = SimpleNamespace(server_handles=[handle])
+    trainer.global_steps = 7
+    monkeypatch.setattr(ray, "get", lambda refs: None)
+
+    def install():
+        events.append(("install",))
+        if failed:
+            raise RuntimeError("partial install")
+
+    if failed:
+        with pytest.raises(RuntimeError, match="partial install"):
+            trainer._sync_external_weights(install)
+        assert events == [("pause",), ("install",)]
+    else:
+        trainer._sync_external_weights(install)
+        assert events == [("pause",), ("install",), ("publish", 7), ("resume",)]

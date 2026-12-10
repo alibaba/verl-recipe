@@ -35,6 +35,7 @@ core dataclass schema.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any, Optional
@@ -75,13 +76,38 @@ class ExternalSGLangProxyServer:
         self.max_model_len = int(max_model_len)
         self.timeout = timeout
         self.global_steps = 0
+        self._admission = asyncio.Condition()
+        self._paused = False
+        self._active = 0
 
     def _client(self):
         import httpx
 
         return httpx.AsyncClient(timeout=self.timeout)
 
-    async def generate(
+    async def generate(self, *args, **kwargs) -> TokenOutput:
+        async with self._admission:
+            await self._admission.wait_for(lambda: not self._paused)
+            self._active += 1
+        try:
+            return await self._generate(*args, **kwargs)
+        finally:
+            async with self._admission:
+                self._active -= 1
+                self._admission.notify_all()
+
+    async def pause_for_weight_update(self):
+        """Stop admitting requests and drain model calls before changing weights."""
+        async with self._admission:
+            self._paused = True
+            await self._admission.wait_for(lambda: self._active == 0)
+
+    async def resume_after_weight_update(self):
+        async with self._admission:
+            self._paused = False
+            self._admission.notify_all()
+
+    async def _generate(
         self,
         prompt_ids,
         sampling_params: dict[str, Any],
@@ -92,6 +118,7 @@ class ExternalSGLangProxyServer:
         bootstrap_port: Optional[int] = None,
         bootstrap_room: Optional[int] = None,
     ) -> TokenOutput:
+        begin_version = self.global_steps
         # Normalize prompt_ids to a flat list[int] (mirror SGLangHttpServer).
         if hasattr(prompt_ids, "keys") and "input_ids" in prompt_ids:
             prompt_ids = list(prompt_ids["input_ids"])
@@ -150,7 +177,11 @@ class ExternalSGLangProxyServer:
             token_ids=token_ids,
             log_probs=log_probs,
             stop_reason=finish_reason,
-            extra_fields={"global_steps": self.global_steps},
+            extra_fields={
+                "global_steps": self.global_steps,
+                "min_global_steps": begin_version,
+                "max_global_steps": self.global_steps,
+            },
         )
 
     # ---- address + lifecycle hooks the replica / load balancer call --------- #

@@ -124,3 +124,13 @@ pre-commit run
 # for all files in the repo
 pre-commit run --all-files
 ```
+
+## Alibaba Agent RL extensions
+
+The `release-remote-agent-rl` development branch uses
+[`recoverable_rl`](recoverable_rl/README.md) for external Agent execution,
+durable per-call trajectories and optional rollout/job recovery.
+[`remote_megatron_sglang`](remote_megatron_sglang/README.md) connects externally
+managed training and inference engines. See the
+[migration guide](recoverable_rl/MIGRATION.md) for the consolidated entry points
+and the preserved legacy branch.

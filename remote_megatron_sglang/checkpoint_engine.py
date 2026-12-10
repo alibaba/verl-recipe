@@ -15,8 +15,7 @@
 Weight sync to an EXTERNALLY-DEPLOYED SGLang service (not launched by verl / not
 in verl's Ray cluster).
 
-This is "Plan A" from
-``recipe/agentic/docs/external-sglang-weight-sync-analysis.md``: reuse SGLang's
+Reuse SGLang's
 existing HTTP weight-update API and push full HF-format weights over a NCCL
 process group that the trainer (rank 0) and the SGLang TP workers jointly form.
 
@@ -348,4 +347,12 @@ class ExternalSGLangCheckpointManager(CheckpointEngineManager):
         # offloaded to a thread), matching ExternalCheckpointManager.
         import ray
 
-        ray.get(list(self.trainer.update_weights(global_steps=global_steps, mode=self.backend)))
+        handles = [handle for replica in self.replicas for handle in replica.servers]
+        if handles:
+            await asyncio.gather(*[handle.pause_for_weight_update.remote() for handle in handles])
+        ray.get(list(self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)))
+        # Publish the version only after the external engines acknowledge installation.
+        if handles:
+            if global_steps is not None:
+                await asyncio.gather(*[handle.set_global_steps.remote(global_steps) for handle in handles])
+            await asyncio.gather(*[handle.resume_after_weight_update.remote() for handle in handles])
