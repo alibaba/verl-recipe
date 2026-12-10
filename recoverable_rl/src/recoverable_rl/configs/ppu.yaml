@@ -1,0 +1,12 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - runtime
+  - _self_
+
+actor_rollout_ref:
+  rollout:
+    checkpoint_engine:
+      custom_backend_module: recoverable_rl.ppu_collective

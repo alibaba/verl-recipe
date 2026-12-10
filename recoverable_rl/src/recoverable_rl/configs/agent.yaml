@@ -1,0 +1,35 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+algorithm:
+  adv_estimator: grpo
+
+actor_rollout_ref:
+  rollout:
+    # Trainer/backend ownership stays with verl or another recipe.
+    name: sglang
+    mode: async
+    calculate_log_probs: true
+    n: 2
+    agent:
+      default_agent_loop: recoverable_rl_remote_agent
+    custom:
+      recoverable_rl:
+        run_id: ${oc.env:RECOVERABLE_RL_RUN_ID}
+        state_dir: ${oc.env:RECOVERABLE_RL_STATE_DIR}
+        harbor_url: ${oc.env:HARBOR_SERVER_URL}
+        agent_name: ${oc.env:REMOTE_AGENT_NAME}
+        sandbox_mode: server
+        environment_kwargs: {}
+        agent_kwargs: {}
+        task_pools: {}
+        rollout_recovery: false
+
+trainer:
+  v1:
+    trainer_mode: sync

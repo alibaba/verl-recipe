@@ -1,0 +1,185 @@
+From 92812355a74103eb24ffe872add5b6f88c7e748a Mon Sep 17 00:00:00 2001
+From: "yueming.wk" <yueming.wk@alibaba-inc.com>
+Date: Mon, 2 Nov 2026 14:51:15 +0800
+Subject: [PATCH] [trainer] fix: complete runtime extension lifecycle
+
+Run failure and final lifecycle notifications for every instrumented trainer
+exit path, including failures raised before the training body starts. Ensure
+later cleanup notifications still run when an earlier lifecycle callback
+raises.
+
+Co-authored-by: OpenAI Codex <codex@openai.com>
+(cherry picked from commit f72d83df2fad0e8615b7c9074fe70ca92e28929c)
+---
+ .../ppo/v1/test_runtime_extension_on_cpu.py   | 85 +++++++++++++++++++
+ verl/trainer/ppo/v1/trainer_base.py           | 16 +---
+ verl/trainer/runtime_extension.py             | 25 +++++-
+ 3 files changed, 110 insertions(+), 16 deletions(-)
+
+diff --git a/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py b/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py
+index 5ca93ca5..5d6badaa 100644
+--- a/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py
+@@ -102,3 +102,88 @@ def test_restart_decision_stops_at_safe_point():
+ 
+     with pytest.raises(RuntimeExtensionRestartRequired, match="requested restart at step_boundary"):
+         registry.reach(SafePoint.STEP_BOUNDARY)
++
++
++def _recording_registry():
++    registry = RuntimeExtensionRegistry(
++        capabilities=(RuntimeCapability.EVENTS, RuntimeCapability.SAFE_POINTS), run_id="run-1"
++    )
++    extension = RecordingExtension()
++    registry.register(extension)
++    return registry, extension
++
++
++def test_fit_lifecycle_completes_on_success():
++    registry, extension = _recording_registry()
++
++    assert registry.run_fit_lifecycle(lambda: "result") == "result"
++    assert extension.safe_points == [SafePoint.BEFORE_FIT, SafePoint.AFTER_FIT]
++    assert [event.topic for event in extension.events] == ["trainer.fit.started", "trainer.fit.finished"]
++
++
++@pytest.mark.parametrize("failure_stage", ["before_fit", "fit_started", "fit"])
++def test_fit_lifecycle_completes_failure_and_final_paths(monkeypatch, failure_stage):
++    registry, extension = _recording_registry()
++    error = RuntimeError(failure_stage)
++    original_reach = registry.reach
++    original_publish = registry.publish
++
++    def reach(safe_point):
++        if failure_stage == "before_fit" and safe_point is SafePoint.BEFORE_FIT:
++            raise error
++        return original_reach(safe_point)
++
++    def publish(topic, **payload):
++        if failure_stage == "fit_started" and topic == "trainer.fit.started":
++            raise error
++        return original_publish(topic, **payload)
++
++    monkeypatch.setattr(registry, "reach", reach)
++    monkeypatch.setattr(registry, "publish", publish)
++
++    def fit():
++        raise error
++
++    with pytest.raises(RuntimeError) as raised:
++        registry.run_fit_lifecycle(fit)
++
++    assert raised.value is error
++    assert extension.safe_points[-2:] == [SafePoint.TERMINAL_FAILURE, SafePoint.AFTER_FIT]
++    assert [event.topic for event in extension.events][-2:] == ["trainer.fit.failed", "trainer.fit.finished"]
++
++
++@pytest.mark.parametrize("failure_stage", ["failure_report", "terminal_failure", "after_fit"])
++def test_fit_lifecycle_continues_after_cleanup_hook_failure(monkeypatch, failure_stage):
++    registry, extension = _recording_registry()
++    training_error = RuntimeError("training failed")
++    hook_error = RuntimeError(f"{failure_stage} failed")
++    original_reach = registry.reach
++    original_publish = registry.publish
++
++    def reach(safe_point):
++        if failure_stage == "terminal_failure" and safe_point is SafePoint.TERMINAL_FAILURE:
++            raise hook_error
++        if failure_stage == "after_fit" and safe_point is SafePoint.AFTER_FIT:
++            raise hook_error
++        return original_reach(safe_point)
++
++    def publish(topic, **payload):
++        if failure_stage == "failure_report" and topic == "trainer.fit.failed":
++            raise hook_error
++        return original_publish(topic, **payload)
++
++    monkeypatch.setattr(registry, "reach", reach)
++    monkeypatch.setattr(registry, "publish", publish)
++
++    def fit():
++        raise training_error
++
++    with pytest.raises(RuntimeError) as raised:
++        registry.run_fit_lifecycle(fit)
++
++    assert raised.value is hook_error
++    assert extension.events[-1].topic == "trainer.fit.finished"
++    if failure_stage == "failure_report":
++        assert extension.safe_points[-2:] == [SafePoint.TERMINAL_FAILURE, SafePoint.AFTER_FIT]
++    elif failure_stage == "terminal_failure":
++        assert extension.safe_points[-1] is SafePoint.AFTER_FIT
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 7a2a3142..5114c5d0 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -472,21 +472,7 @@ class PPOTrainer(ABC):
+         """Run training while notifying registered runtime extensions."""
+         if not self.runtime_extensions:
+             return self._fit(agent_loop_manager)
+-        self.runtime_extensions.reach(SafePoint.BEFORE_FIT)
+-        self.runtime_extensions.publish("trainer.fit.started")
+-        try:
+-            return self._fit(agent_loop_manager)
+-        except BaseException as error:
+-            self.runtime_extensions.publish(
+-                "trainer.fit.failed",
+-                error_type=type(error).__name__,
+-                message=str(error),
+-            )
+-            self.runtime_extensions.reach(SafePoint.TERMINAL_FAILURE)
+-            raise
+-        finally:
+-            self.runtime_extensions.reach(SafePoint.AFTER_FIT)
+-            self.runtime_extensions.publish("trainer.fit.finished")
++        return self.runtime_extensions.run_fit_lifecycle(lambda: self._fit(agent_loop_manager))
+ 
+     def _fit(self, agent_loop_manager: AgentLoopManager):
+         """Run the training loop; fit owns custom reader cleanup."""
+diff --git a/verl/trainer/runtime_extension.py b/verl/trainer/runtime_extension.py
+index 95729a22..b7a407b3 100644
+--- a/verl/trainer/runtime_extension.py
++++ b/verl/trainer/runtime_extension.py
+@@ -23,9 +23,10 @@ from collections.abc import Callable, Iterable, Mapping
+ from dataclasses import dataclass, field
+ from enum import Enum
+ from types import MappingProxyType
+-from typing import Any, Protocol, runtime_checkable
++from typing import Any, Protocol, TypeVar, runtime_checkable
+ 
+ RUNTIME_EXTENSION_API_VERSION = 1
++T = TypeVar("T")
+ 
+ 
+ class RuntimeCapability(str, Enum):
+@@ -234,6 +235,28 @@ class RuntimeExtensionRegistry:
+         self.events.publish(event)
+         return event
+ 
++    def run_fit_lifecycle(self, fit: Callable[[], T]) -> T:
++        """Run a fit callback while completing every lifecycle exit path."""
++        try:
++            self.reach(SafePoint.BEFORE_FIT)
++            self.publish("trainer.fit.started")
++            return fit()
++        except BaseException as error:
++            try:
++                self.publish(
++                    "trainer.fit.failed",
++                    error_type=type(error).__name__,
++                    message=str(error),
++                )
++            finally:
++                self.reach(SafePoint.TERMINAL_FAILURE)
++            raise
++        finally:
++            try:
++                self.reach(SafePoint.AFTER_FIT)
++            finally:
++                self.publish("trainer.fit.finished")
++
+     def close(self) -> None:
+         """Close all registrations."""
+         with self._lock:
+-- 
+2.55.0

@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "upstream_base": "ad1bc16836ad07ac349598a1ae1ad26a6c8ada2f",
+  "required_verl": "da29c4258cd5cd40f498688f63adbd14f3f44e65",
+  "official_recipe_base": "385df518835f5f68d33964cf06cba86646d18f74",
+  "internal_recipe_base": "60a24c7024e90f74a26cf372b851eb237eb51183",
+  "allowed_paths": [
+    "docs/advance/runtime_extension_hooks.md",
+    "tests/trainer/ppo/v1/test_checkpoint_manager_selection_on_cpu.py",
+    "tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py",
+    "tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py",
+    "tests/trainer/ppo/v1/test_trainer_base_on_cpu.py",
+    "tests/utils/ckpt/test_fsdp_checkpoint_factory_on_cpu.py",
+    "verl/trainer/__init__.py",
+    "verl/trainer/config/_generated_ppo_megatron_trainer.yaml",
+    "verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml",
+    "verl/trainer/config/_generated_ppo_trainer.yaml",
+    "verl/trainer/config/_generated_ppo_veomni_trainer.yaml",
+    "verl/trainer/config/actor/actor.yaml",
+    "verl/trainer/config/config.py",
+    "verl/trainer/config/critic/critic.yaml",
+    "verl/trainer/ppo/v1/replay_buffer.py",
+    "verl/trainer/ppo/v1/trainer_base.py",
+    "verl/trainer/ppo/v1/trainer_separate_async.py",
+    "verl/trainer/runtime_extension.py",
+    "verl/utils/checkpoint/fsdp_checkpoint_manager.py",
+    "verl/workers/engine/fsdp/transformer_impl.py"
+  ],
+  "patches": [
+    {
+      "file": "upstream_backports/0001-runtime-extension-hooks.patch",
+      "commit": "1a454e79b0a5c41b4aeb94c03f77d23173c560af",
+      "original_source_commit": "eb42e8daff55d04e4e2ba9e0e2682c9872220444",
+      "upstream_tracking": "https://github.com/verl-project/verl/pull/8490",
+      "depends_on": [],
+      "deletion_condition": "Drop when the upstream runtime API and polling/fit safe points provide the same contract."
+    },
+    {
+      "file": "upstream_backports/0002-runtime-lifecycle.patch",
+      "commit": "92812355a74103eb24ffe872add5b6f88c7e748a",
+      "original_source_commit": "f72d83df2fad0e8615b7c9074fe70ca92e28929c",
+      "upstream_tracking": "https://github.com/verl-project/verl/pull/8490",
+      "depends_on": [
+        "upstream_backports/0001-runtime-extension-hooks.patch"
+      ],
+      "deletion_condition": "Drop when upstream includes complete lifecycle exit notifications."
+    },
+    {
+      "file": "minimal_hooks/0003-current-reader-cleanup.patch",
+      "commit": "18bc73fde099e7c96b272d19c1f67a178f578f7d",
+      "original_source_commit": null,
+      "upstream_tracking": "https://github.com/verl-project/verl/pull/8490",
+      "depends_on": [
+        "upstream_backports/0002-runtime-lifecycle.patch"
+      ],
+      "deletion_condition": "Drop with an upstream hook implementation that already preserves custom-reader cleanup on every exit."
+    },
+    {
+      "file": "minimal_hooks/0004-checkpoint-manager-factory.patch",
+      "commit": "59d63ab7f938f6861a2014a6fce7ac738dcc5ac9",
+      "original_source_commit": null,
+      "upstream_tracking": null,
+      "depends_on": [],
+      "deletion_condition": "Drop when upstream V1 constructors honor the existing checkpoint_manager_class setting."
+    },
+    {
+      "file": "minimal_hooks/0005-fsdp-checkpoint-io.patch",
+      "commit": "da29c4258cd5cd40f498688f63adbd14f3f44e65",
+      "original_source_commit": null,
+      "upstream_tracking": null,
+      "depends_on": [],
+      "deletion_condition": "Drop when upstream provides equivalent FSDP training checkpoint manager selection and paired state I/O hooks."
+    }
+  ]
+}

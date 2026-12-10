@@ -1,0 +1,889 @@
+From 1a454e79b0a5c41b4aeb94c03f77d23173c560af Mon Sep 17 00:00:00 2001
+From: "yueming.wk" <yueming.wk@alibaba-inc.com>
+Date: Mon, 2 Nov 2026 14:45:56 +0800
+Subject: [PATCH] [trainer] feat: add runtime extension hooks
+
+Add a versioned runtime extension contract with ordered lifecycle events,
+safe points, capability validation, and closeable registrations. Integrate
+the contract with PPO training and sync/async replay-buffer wait progress
+while preserving the direct no-extension execution path.
+
+Co-authored-by: OpenAI Codex <codex@openai.com>
+(cherry picked from commit eb42e8daff55d04e4e2ba9e0e2682c9872220444)
+---
+ docs/advance/runtime_extension_hooks.md       |  92 +++++++
+ .../ppo/v1/test_replay_buffer_on_cpu.py       |  56 ++++
+ .../ppo/v1/test_runtime_extension_on_cpu.py   | 104 ++++++++
+ .../ppo/v1/test_trainer_base_on_cpu.py        |  30 +++
+ verl/trainer/__init__.py                      |  26 ++
+ verl/trainer/ppo/v1/replay_buffer.py          |  53 ++++
+ verl/trainer/ppo/v1/trainer_base.py           |  63 ++++-
+ verl/trainer/runtime_extension.py             | 249 ++++++++++++++++++
+ 8 files changed, 666 insertions(+), 7 deletions(-)
+ create mode 100644 docs/advance/runtime_extension_hooks.md
+ create mode 100644 tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py
+ create mode 100644 verl/trainer/runtime_extension.py
+
+diff --git a/docs/advance/runtime_extension_hooks.md b/docs/advance/runtime_extension_hooks.md
+new file mode 100644
+index 00000000..c06e4c5f
+--- /dev/null
++++ b/docs/advance/runtime_extension_hooks.md
+@@ -0,0 +1,92 @@
++# Proposal: runtime extension hooks for external controllers
++
++Last updated: 11/02/2026
++
++## Motivation
++
++VeRL currently lacks a supported way for an external component to observe runtime events, participate at safe execution points, and request controlled topology changes without subclassing the trainer or accessing private manager state. This proposal adds narrow, versioned, disabled-by-default runtime extension points while VeRL retains authority over trainer progress, Ray resources, rollout membership, and checkpoint receivers.
++
++The hook is a general runtime extension mechanism. Recovery is the first intended consumer because it needs all three capabilities: runtime events, safe-point coordination, and transactional membership changes. Other consumers may use a subset of the same contract for diagnostics, adaptive resource management, validation, or orchestration.
++
++The intended API is:
++
++```python
++trainer = create_trainer(config)
++registration = trainer.register_runtime_extension(recovery_extension)
++try:
++    trainer.fit()
++finally:
++    registration.close()
++```
++
++A later factory integration may discover providers through a versioned Python entry-point group. A trainer with no registered extensions must preserve the current execution path.
++
++## Runtime context
++
++VeRL exposes a versioned, capability-based context rather than the trainer object:
++
++```python
++@dataclass(frozen=True)
++class RuntimeExtensionContext:
++    run_id: str
++    api_version: int
++    capabilities: frozenset[RuntimeCapability]
++```
++
++The first implementation grants `events` and `safe_points`. Later membership-controller capabilities can add narrow handles for rollout and checkpoint changes. Those handles will expose supported operations and opaque references; consumers will not receive Ray actor handles, placement groups, vLLM engines, or mutable trainer containers.
++
++## Required hooks
++
++The trainer provides ordered callbacks for `before_fit`, `step_boundary`, `waiting_for_samples`, `after_fit`, and `terminal_failure`. `waiting_for_samples` is emitted from the built-in replay buffers on every unsuccessful poll. This covers synchronous sampling inside `ReplayBuffer.sample()` and asynchronous pre-waiting inside `ReplayBufferAsync.wait_for_sampleable()`.
++
++Each wait event includes trainer mode, global step, partition, required and available group counts, pending and running counts, elapsed wait time, poll interval, and poll count. Replay buffers do not impose a training timeout. A consumer detects a stall by comparing `elapsed_seconds` with its policy threshold and correlating the queue state with rollout health events. This keeps timeout policy outside the generic hook while allowing recovery to run before another step boundary is reached. Custom samplers can provide the same observation contract when they implement their own blocking loop.
++
++A safe-point callback returns `CONTINUE` or `RESTART_REQUIRED`. A consumer may finish synchronous coordination before returning. It cannot mutate optimizer state concurrently with a training step or weight synchronization.
++
++## Events and membership
++
++Rollout adapters publish stable, versioned events such as `replica_failed` and `engine_unhealthy`. Events include run ID, logical recovery unit, generation, evidence level, stable event ID, and physical identities when known. Business errors, tool failures, and a single timeout are not confirmed death.
++
++VeRL owns transactional membership controllers:
++
++```python
++rollout.register_membership_controller(controller)
++checkpoint.register_receiver_controller(controller)
++```
++
++Controllers must support generation fencing, candidate registration, receiver updates, compare-and-swap activation, late-result rejection, and idempotent operation lookup. An RPC timeout never proves that a mutation was rejected.
++
++The membership-controller interfaces are the next implementation stage. This PR implements the generic registry, event bus, trainer lifecycle integration, and capability validation used by those controllers.
++
++## Registration lifecycle
++
++`register_runtime_extension()` validates API versions and requested capabilities, subscribes the consumer to declared events, installs its safe-point callbacks, and returns one closeable registration. Duplicate registration of the same consumer fails before installing callbacks. Consumers request only the capabilities they need; registering an observer does not grant topology mutation authority.
++
++A recovery package consumes this generic API through a small VeRL adapter. The adapter connects its recovery coordinator and infrastructure provider, subscribes to failure and membership events, installs generation-aware request retry, and invokes membership controllers only at permitted safe points. Recovery policy, Journal, audit, and infrastructure integration remain outside VeRL.
++
++VeRL owns the extension registry, capability authorization, framework topology, actor lifecycle operations, membership publication, policy-version evidence, and collective safety. The generic hook does not import or depend on a recovery implementation.
++
++## Non-goals
++
++- Encoding recovery policy in the generic extension registry.
++- Hiding PPU/NCCL or TensorDict compatibility changes in extension installation.
++- Letting an external controller allocate arbitrary cluster GPUs.
++- Retrying a mutation under a new operation ID after timeout.
++- Treating before/after-step hooks as sufficient when sample collection is blocked.
++
++## Incremental delivery
++
++1. Add the generic hook registry, event bus, runtime context, capability validation, trainer lifecycle integration, and tests without enabling a consumer. This PR includes this stage.
++2. Add rollout and checkpoint membership-controller interfaces and generation-fencing tests.
++3. Implement recovery as a consumer and convert the native recovery recipe from a trainer subclass to `register_runtime_extension()`.
++4. Optionally add entry-point discovery after the explicit API is stable.
++
++## Acceptance criteria
++
++- Ordinary `PPOTrainerSeparateAsync` can register a runtime extension without subclassing.
++- Recovery can consume the extension API without adding recovery-specific imports to VeRL.
++- No registered extensions produces no callbacks, event subscriptions, or membership wrappers.
++- Duplicate registration, version mismatch, and missing capabilities fail at startup.
++- Recovery runs while the trainer is waiting for samples.
++- Unknown mutation outcomes retain ownership and are reconciled by operation ID.
++- Recovery policy outside the VeRL adapter imports no Ray, vLLM, or trainer implementation.
+diff --git a/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py b/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py
+index 4e3f5bf9..481b50d7 100644
+--- a/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_replay_buffer_on_cpu.py
+@@ -60,6 +60,7 @@ def _make_rb(
+     gen_batch_size: int = 1,
+     max_inflight_gen_batches: int = 1,
+     sync_refill_failed_groups: bool = False,
++    wait_observer=None,
+ ) -> ReplayBuffer:
+     """Construct a ReplayBuffer with defaults that keep generic samples on-policy."""
+     replay_buffer_cls = ReplayBuffer if trainer_mode == "sync" else ReplayBufferAsync
+@@ -76,6 +77,7 @@ def _make_rb(
+         gen_batch_size=gen_batch_size,
+         max_inflight_gen_batches=max_inflight_gen_batches,
+         sync_refill_failed_groups=sync_refill_failed_groups,
++        wait_observer=wait_observer,
+     )
+ 
+ 
+@@ -1264,6 +1266,60 @@ def test_wait_for_sampleable_blocks_below_the_target(tq_init, partition_id):
+         _clear_partition(partition_id)
+ 
+ 
++def test_async_wait_reports_poll_progress(tq_init, partition_id):
++    ready = PromptSpec(uid=_uid(), status="finished", sessions=1)
++    pending = PromptSpec(uid=_uid(), status="running", sessions=1)
++    _produce(partition_id, [ready, pending]).join_and_check()
++    states = []
++
++    rb = _make_rb(trainer_mode="colocate_async", wait_observer=states.append)
++    waiter = WaitConsumer(rb, partition_id, target_count=2, global_steps=3)
++    try:
++        waiter.start()
++        time.sleep(POLL_INTERVAL * 5)
++        _set_prompt_status(partition_id, pending.uid, "finished", global_steps=3)
++        waiter.metrics_or_raise()
++
++        assert states
++        assert states[-1].trainer_mode == "colocate_async"
++        assert states[-1].global_step == 3
++        assert states[-1].required == 2
++        assert states[-1].available == 1
++        assert states[-1].running == 1
++        assert states[-1].poll_count >= 1
++        assert states[-1].elapsed_seconds >= 0
++    finally:
++        waiter.join(timeout=10.0)
++        _clear_partition(partition_id)
++
++
++def test_sync_sample_reports_poll_progress(tq_init, partition_id):
++    ready = PromptSpec(uid=_uid(), status="finished", sessions=1)
++    pending = PromptSpec(uid=_uid(), status="running", sessions=1)
++    _produce(partition_id, [ready, pending]).join_and_check()
++    states = []
++
++    rb = _make_rb(trainer_mode="sync", wait_observer=states.append)
++    consumer = SampleConsumer(rb, partition_id, batch_size=2, global_steps=4)
++    try:
++        consumer.start()
++        time.sleep(POLL_INTERVAL * 5)
++        _set_prompt_status(partition_id, pending.uid, "finished", global_steps=4)
++        consumer.result_or_raise()
++
++        assert states
++        assert states[-1].trainer_mode == "sync"
++        assert states[-1].global_step == 4
++        assert states[-1].required == 2
++        assert states[-1].available == 1
++        assert states[-1].running == 1
++        assert states[-1].poll_count >= 1
++        assert states[-1].elapsed_seconds >= 0
++    finally:
++        consumer.join(timeout=10.0)
++        _clear_partition(partition_id)
++
++
+ def test_wait_for_sampleable_replaces_groups_sample_would_have_evicted(tq_init, partition_id):
+     # Without eviction and refill the wait would sit forever on a group that can never be trained on.
+     stale = PromptSpec(uid=_uid(), status="finished", sessions=1, global_steps=0)
+diff --git a/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py b/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py
+new file mode 100644
+index 00000000..5ca93ca5
+--- /dev/null
++++ b/tests/trainer/ppo/v1/test_runtime_extension_on_cpu.py
+@@ -0,0 +1,104 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from dataclasses import dataclass, field
++
++import pytest
++
++from verl.trainer.runtime_extension import (
++    RUNTIME_EXTENSION_API_VERSION,
++    RuntimeCapability,
++    RuntimeEvent,
++    RuntimeExtensionContext,
++    RuntimeExtensionRegistry,
++    RuntimeExtensionRestartRequired,
++    SafePoint,
++    SafePointDecision,
++)
++
++
++@dataclass
++class RecordingExtension:
++    name: str = "recording"
++    api_version: int = RUNTIME_EXTENSION_API_VERSION
++    required_capabilities: tuple[RuntimeCapability, ...] = (
++        RuntimeCapability.EVENTS,
++        RuntimeCapability.SAFE_POINTS,
++    )
++    events: list[RuntimeEvent] = field(default_factory=list)
++    safe_points: list[SafePoint] = field(default_factory=list)
++    decision: SafePointDecision = SafePointDecision.CONTINUE
++
++    def on_event(self, context: RuntimeExtensionContext, event: RuntimeEvent) -> None:
++        assert context.api_version == RUNTIME_EXTENSION_API_VERSION
++        self.events.append(event)
++
++    def on_safe_point(self, context: RuntimeExtensionContext, safe_point: SafePoint) -> SafePointDecision:
++        assert context.run_id
++        self.safe_points.append(safe_point)
++        return self.decision
++
++
++def test_register_deliver_and_close_extension():
++    registry = RuntimeExtensionRegistry(
++        capabilities=(RuntimeCapability.EVENTS, RuntimeCapability.SAFE_POINTS), run_id="run-1"
++    )
++    extension = RecordingExtension()
++
++    assert not registry
++    registration = registry.register(extension)
++    assert registry
++    event = registry.publish("trainer.started", step=0)
++    registry.reach(SafePoint.BEFORE_FIT)
++
++    assert extension.events == [event]
++    assert event.payload == {"step": 0}
++    assert extension.safe_points == [SafePoint.BEFORE_FIT]
++
++    registration.close()
++    registration.close()
++    assert not registry
++    registry.publish("trainer.stopped")
++    registry.reach(SafePoint.AFTER_FIT)
++    assert extension.events == [event]
++    assert extension.safe_points == [SafePoint.BEFORE_FIT]
++
++
++def test_registration_rejects_duplicate_version_and_missing_capability():
++    registry = RuntimeExtensionRegistry(capabilities=(RuntimeCapability.EVENTS,))
++    extension = RecordingExtension(required_capabilities=(RuntimeCapability.EVENTS,))
++    registry.register(extension)
++
++    with pytest.raises(ValueError, match="already registered"):
++        registry.register(extension)
++
++    incompatible = RecordingExtension(name="incompatible", api_version=99)
++    with pytest.raises(ValueError, match="requires API version 99"):
++        registry.register(incompatible)
++
++    missing = RecordingExtension(name="missing", required_capabilities=(RuntimeCapability.SAFE_POINTS,))
++    with pytest.raises(ValueError, match="unavailable capabilities: safe_points"):
++        registry.register(missing)
++
++
++def test_restart_decision_stops_at_safe_point():
++    registry = RuntimeExtensionRegistry(capabilities=(RuntimeCapability.SAFE_POINTS,))
++    extension = RecordingExtension(
++        required_capabilities=(RuntimeCapability.SAFE_POINTS,),
++        decision=SafePointDecision.RESTART_REQUIRED,
++    )
++    registry.register(extension)
++
++    with pytest.raises(RuntimeExtensionRestartRequired, match="requested restart at step_boundary"):
++        registry.reach(SafePoint.STEP_BOUNDARY)
+diff --git a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
+index ab875243..5de0958a 100644
+--- a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
+@@ -21,6 +21,7 @@ from omegaconf import OmegaConf
+ 
+ from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
+ from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
++from verl.trainer.runtime_extension import RuntimeCapability, RuntimeExtensionRegistry
+ 
+ 
+ def test_greedy_reward_baseline_does_not_request_score_centering_heads():
+@@ -42,6 +43,35 @@ class _CustomSampler:
+         self.kwargs = kwargs
+ 
+ 
++def _trainer_without_extensions() -> _StubTrainer:
++    trainer = _StubTrainer.__new__(_StubTrainer)
++    trainer.runtime_extensions = RuntimeExtensionRegistry(
++        capabilities=(RuntimeCapability.EVENTS, RuntimeCapability.SAFE_POINTS)
++    )
++    return trainer
++
++
++def test_fit_without_extensions_delegates_directly():
++    trainer = _trainer_without_extensions()
++    result = object()
++    agent_loop_manager = object()
++    trainer._fit = MagicMock(return_value=result)
++
++    assert trainer.fit(agent_loop_manager) is result
++    trainer._fit.assert_called_once_with(agent_loop_manager)
++
++
++def test_fit_without_extensions_preserves_original_exception():
++    trainer = _trainer_without_extensions()
++    error = RuntimeError("training failed")
++    trainer._fit = MagicMock(side_effect=error)
++
++    with pytest.raises(RuntimeError) as raised:
++        trainer.fit(object())
++
++    assert raised.value is error
++
++
+ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync") -> _StubTrainer:
+     trainer = _StubTrainer.__new__(_StubTrainer)
+     trainer.trainer_mode = trainer_mode
+diff --git a/verl/trainer/__init__.py b/verl/trainer/__init__.py
+index 1ce90c5e..94158198 100644
+--- a/verl/trainer/__init__.py
++++ b/verl/trainer/__init__.py
+@@ -11,3 +11,29 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++
++from verl.trainer.runtime_extension import (
++    RUNTIME_EXTENSION_API_VERSION,
++    RuntimeCapability,
++    RuntimeEvent,
++    RuntimeExtension,
++    RuntimeExtensionContext,
++    RuntimeExtensionRegistration,
++    RuntimeExtensionRestartRequired,
++    SafePoint,
++    SafePointDecision,
++    SampleWaitState,
++)
++
++__all__ = [
++    "RUNTIME_EXTENSION_API_VERSION",
++    "RuntimeCapability",
++    "RuntimeEvent",
++    "RuntimeExtension",
++    "RuntimeExtensionContext",
++    "RuntimeExtensionRegistration",
++    "RuntimeExtensionRestartRequired",
++    "SampleWaitState",
++    "SafePoint",
++    "SafePointDecision",
++]
+diff --git a/verl/trainer/ppo/v1/replay_buffer.py b/verl/trainer/ppo/v1/replay_buffer.py
+index f36f524d..e37b8792 100644
+--- a/verl/trainer/ppo/v1/replay_buffer.py
++++ b/verl/trainer/ppo/v1/replay_buffer.py
+@@ -15,12 +15,14 @@ import logging
+ import os
+ import time
+ from collections import Counter, defaultdict
++from collections.abc import Callable
+ 
+ import numpy as np
+ import transfer_queue as tq
+ from omegaconf import DictConfig
+ from transfer_queue import KVBatchMeta
+ 
++from verl.trainer.runtime_extension import SampleWaitState
+ from verl.utils.dataset.dataloader import DataLoaderExhausted
+ from verl.utils.skip import SkipManager
+ 
+@@ -149,6 +151,7 @@ class ReplayBuffer:
+         gen_batch_size: int | None = None,
+         max_inflight_gen_batches: int = 1,
+         sync_refill_failed_groups: bool = False,
++        wait_observer: Callable[[SampleWaitState], None] | None = None,
+     ):
+         self.trainer_mode = trainer_mode
+         self.trainer_config = trainer_config
+@@ -164,6 +167,7 @@ class ReplayBuffer:
+         self.sync_refill_failed_groups = sync_refill_failed_groups
+         # Set by the trainer only after a custom source actually raises StopIteration.
+         self.input_exhausted = False
++        self.wait_observer = wait_observer
+ 
+         if self.max_off_policy_threshold is not None:
+             assert isinstance(self.max_off_policy_threshold, int) and self.max_off_policy_threshold > 0, (
+@@ -421,6 +425,33 @@ class ReplayBuffer:
+             return now
+         return last_debug_time
+ 
++    def _notify_sample_wait(
++        self,
++        *,
++        global_steps: int,
++        partition_id: str,
++        required: int,
++        available: int,
++        started_at: float,
++        poll_count: int,
++    ) -> None:
++        if self.wait_observer is None:
++            return
++        self.wait_observer(
++            SampleWaitState(
++                trainer_mode=self.trainer_mode,
++                partition_id=partition_id,
++                global_step=global_steps,
++                required=required,
++                available=available,
++                pending=len(self.pending_keys[partition_id]),
++                running=len(self.running_keys[partition_id]),
++                elapsed_seconds=time.monotonic() - started_at,
++                poll_interval=self.poll_interval,
++                poll_count=poll_count,
++            )
++        )
++
+     @SkipManager.annotate_tq(role="rollout_tq", phase="sample")
+     def sample(self, global_steps: int, partition_id: str, batch_size: int) -> tuple[KVBatchMeta, dict]:
+         """Sample a batch using synchronous rollout semantics.
+@@ -441,6 +472,8 @@ class ReplayBuffer:
+             dict: Auxiliary metrics.
+         """
+         last_debug_time = time.time()
++        wait_started_at = time.monotonic()
++        poll_count = 0
+         eviction_metrics: dict = {}
+         dapo_enabled = partition_id != "val" and self.filter_groups_metric is not None
+         refill_credit = 0
+@@ -503,6 +536,15 @@ class ReplayBuffer:
+                         eviction_metrics[key] = eviction_metrics.get(key, 0) + len(surplus_uids)
+                 break
+ 
++            poll_count += 1
++            self._notify_sample_wait(
++                global_steps=global_steps,
++                partition_id=partition_id,
++                required=batch_size,
++                available=len(sampleable_keys),
++                started_at=wait_started_at,
++                poll_count=poll_count,
++            )
+             last_debug_time = self._wait_for_next_poll(partition_id, last_debug_time)
+ 
+         selected_uids = set(selected_prompt_uids)
+@@ -570,6 +612,8 @@ class ReplayBufferAsync(ReplayBuffer):
+         Returns the sampleable uids and the eviction metrics accrued while waiting.
+         """
+         last_debug_time = time.time()
++        wait_started_at = time.monotonic()
++        poll_count = 0
+         eviction_metrics: dict = {}
+ 
+         while True:
+@@ -604,6 +648,15 @@ class ReplayBufferAsync(ReplayBuffer):
+                 self._clear_groups(partition_id, sampleable_keys)
+                 raise DataLoaderExhausted
+ 
++            poll_count += 1
++            self._notify_sample_wait(
++                global_steps=global_steps,
++                partition_id=partition_id,
++                required=target_count,
++                available=len(sampleable_keys),
++                started_at=wait_started_at,
++                poll_count=poll_count,
++            )
+             last_debug_time = self._wait_for_next_poll(partition_id, last_debug_time)
+ 
+     @SkipManager.annotate_tq(role="rollout_tq", phase="sample")
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 8418f9cb..7a2a3142 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -73,6 +73,14 @@ from verl.trainer.ppo.utils import (
+ )
+ from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
+ from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
++from verl.trainer.runtime_extension import (
++    RuntimeCapability,
++    RuntimeExtension,
++    RuntimeExtensionRegistration,
++    RuntimeExtensionRegistry,
++    SafePoint,
++    SampleWaitState,
++)
+ from verl.utils import tensordict_utils as tu
+ from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
+ from verl.utils.config import omega_conf_to_dataclass
+@@ -127,6 +135,9 @@ class PPOTrainer(ABC):
+ 
+     def __init__(self, config: DictConfig):
+         self.config = config
++        self.runtime_extensions = RuntimeExtensionRegistry(
++            capabilities=(RuntimeCapability.EVENTS, RuntimeCapability.SAFE_POINTS)
++        )
+         self.checkpoint_callback = build_checkpoint_callback(config)
+         self.use_critic = need_critic(self.config)
+         self.use_reference_policy = need_reference_policy(self.config)
+@@ -183,6 +194,7 @@ class PPOTrainer(ABC):
+                 filter_groups_metric=filter_groups_metric,
+                 sync_refill_failed_groups=sync_refill_failed_groups,
+                 poll_interval=poll_interval,
++                wait_observer=self._on_sample_wait,
+             )
+             if sampler_cls is ReplayBuffer:
+                 filter_groups = self.config.algorithm.get("filter_groups", None)
+@@ -239,11 +251,36 @@ class PPOTrainer(ABC):
+         try:
+             self._setup()
+             self.on_init_end()
++            if self.runtime_extensions:
++                self.runtime_extensions.publish("trainer.initialized")
+             initialized = True
+         finally:
+             if not initialized:
+                 self.close_dataloaders()
+ 
++    def register_runtime_extension(self, extension: RuntimeExtension) -> RuntimeExtensionRegistration:
++        """Register a versioned runtime extension consumer for this trainer."""
++        return self.runtime_extensions.register(extension)
++
++    def _on_sample_wait(self, state: SampleWaitState) -> None:
++        """Notify extensions from the actual replay-buffer polling loop."""
++        if not self.runtime_extensions:
++            return
++        self.runtime_extensions.publish(
++            "trainer.samples.waiting",
++            trainer_mode=state.trainer_mode,
++            partition_id=state.partition_id,
++            global_step=state.global_step,
++            required=state.required,
++            available=state.available,
++            pending=state.pending,
++            running=state.running,
++            elapsed_seconds=state.elapsed_seconds,
++            poll_interval=state.poll_interval,
++            poll_count=state.poll_count,
++        )
++        self.runtime_extensions.reach(SafePoint.WAITING_FOR_SAMPLES)
++
+     def _setup(self):
+         self._init_tokenizer()
+         self._init_dataloader()
+@@ -432,15 +469,24 @@ class PPOTrainer(ABC):
+         return self.reward_loop_manager.reward_loop_worker_handles
+ 
+     def fit(self, agent_loop_manager: AgentLoopManager):
+-        """Fit the trainer with the agent loop manager.
+-
+-        Args:
+-            agent_loop_manager: The agent loop manager to generate sequences.
+-        """
++        """Run training while notifying registered runtime extensions."""
++        if not self.runtime_extensions:
++            return self._fit(agent_loop_manager)
++        self.runtime_extensions.reach(SafePoint.BEFORE_FIT)
++        self.runtime_extensions.publish("trainer.fit.started")
+         try:
+-            self._fit(agent_loop_manager)
++            return self._fit(agent_loop_manager)
++        except BaseException as error:
++            self.runtime_extensions.publish(
++                "trainer.fit.failed",
++                error_type=type(error).__name__,
++                message=str(error),
++            )
++            self.runtime_extensions.reach(SafePoint.TERMINAL_FAILURE)
++            raise
+         finally:
+-            self.close_dataloaders()
++            self.runtime_extensions.reach(SafePoint.AFTER_FIT)
++            self.runtime_extensions.publish("trainer.fit.finished")
+ 
+     def _fit(self, agent_loop_manager: AgentLoopManager):
+         """Run the training loop; fit owns custom reader cleanup."""
+@@ -501,6 +547,9 @@ class PPOTrainer(ABC):
+             is_last_step = self.global_steps >= self.total_training_steps
+             metrics = {}
+             self.timing_raw = {}
++            if self.runtime_extensions:
++                self.runtime_extensions.reach(SafePoint.STEP_BOUNDARY)
++                self.runtime_extensions.publish("trainer.step.started", step=self.global_steps)
+ 
+             # 1. perform rollout and actor/critic training
+             with marked_timer("step", self.timing_raw):
+diff --git a/verl/trainer/runtime_extension.py b/verl/trainer/runtime_extension.py
+new file mode 100644
+index 00000000..95729a22
+--- /dev/null
++++ b/verl/trainer/runtime_extension.py
+@@ -0,0 +1,249 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Versioned runtime extension points for trainer-side consumers."""
++
++from __future__ import annotations
++
++import threading
++import uuid
++from collections import defaultdict
++from collections.abc import Callable, Iterable, Mapping
++from dataclasses import dataclass, field
++from enum import Enum
++from types import MappingProxyType
++from typing import Any, Protocol, runtime_checkable
++
++RUNTIME_EXTENSION_API_VERSION = 1
++
++
++class RuntimeCapability(str, Enum):
++    """Capabilities that a trainer may grant to an extension."""
++
++    EVENTS = "events"
++    SAFE_POINTS = "safe_points"
++
++
++class SafePoint(str, Enum):
++    """Stable trainer locations where an extension may coordinate work."""
++
++    BEFORE_FIT = "before_fit"
++    STEP_BOUNDARY = "step_boundary"
++    WAITING_FOR_SAMPLES = "waiting_for_samples"
++    AFTER_FIT = "after_fit"
++    TERMINAL_FAILURE = "terminal_failure"
++
++
++class SafePointDecision(str, Enum):
++    """Decision returned by an extension at a safe point."""
++
++    CONTINUE = "continue"
++    RESTART_REQUIRED = "restart_required"
++
++
++@dataclass(frozen=True)
++class SampleWaitState:
++    """Progress reported while a replay buffer waits for sampleable groups."""
++
++    trainer_mode: str
++    partition_id: str
++    global_step: int
++    required: int
++    available: int
++    pending: int
++    running: int
++    elapsed_seconds: float
++    poll_interval: float
++    poll_count: int
++
++
++@dataclass(frozen=True)
++class RuntimeEvent:
++    """An immutable event published by the trainer or one of its adapters."""
++
++    topic: str
++    payload: Mapping[str, Any] = field(default_factory=dict)
++    event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
++
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
++
++
++@dataclass(frozen=True)
++class RuntimeExtensionContext:
++    """Public context passed to runtime extensions."""
++
++    run_id: str
++    api_version: int
++    capabilities: frozenset[RuntimeCapability]
++
++
++@runtime_checkable
++class RuntimeExtension(Protocol):
++    """Protocol implemented by a runtime extension consumer."""
++
++    name: str
++    api_version: int
++    required_capabilities: Iterable[RuntimeCapability]
++
++    def on_event(self, context: RuntimeExtensionContext, event: RuntimeEvent) -> None:
++        """Observe a runtime event."""
++
++    def on_safe_point(self, context: RuntimeExtensionContext, safe_point: SafePoint) -> SafePointDecision | None:
++        """Coordinate work at a safe execution point."""
++
++
++class RuntimeExtensionRestartRequired(RuntimeError):
++    """Raised when an extension cannot continue the current trainer process."""
++
++
++class RuntimeEventBus:
++    """Synchronous, ordered event delivery for registered consumers."""
++
++    def __init__(self) -> None:
++        self._subscribers: dict[str, list[Callable[[RuntimeEvent], None]]] = defaultdict(list)
++        self._lock = threading.RLock()
++
++    def subscribe(self, topic: str, callback: Callable[[RuntimeEvent], None]) -> Callable[[], None]:
++        """Subscribe to a topic and return an idempotent unsubscribe callback."""
++        with self._lock:
++            self._subscribers[topic].append(callback)
++        closed = False
++
++        def unsubscribe() -> None:
++            nonlocal closed
++            with self._lock:
++                if closed:
++                    return
++                closed = True
++                self._subscribers[topic].remove(callback)
++                if not self._subscribers[topic]:
++                    del self._subscribers[topic]
++
++        return unsubscribe
++
++    def publish(self, event: RuntimeEvent) -> None:
++        """Deliver an event to exact-topic and wildcard subscribers."""
++        with self._lock:
++            callbacks = tuple(self._subscribers.get(event.topic, ())) + tuple(self._subscribers.get("*", ()))
++        for callback in callbacks:
++            callback(event)
++
++
++class RuntimeExtensionRegistration:
++    """Closeable ownership handle for one registered extension."""
++
++    def __init__(self, registry: RuntimeExtensionRegistry, name: str) -> None:
++        self._registry = registry
++        self.name = name
++        self._closed = False
++
++    def close(self) -> None:
++        """Remove the extension and all subscriptions it owns."""
++        if self._closed:
++            return
++        self._closed = True
++        self._registry._unregister(self.name)
++
++    def __enter__(self) -> RuntimeExtensionRegistration:
++        return self
++
++    def __exit__(self, *_: object) -> None:
++        self.close()
++
++
++class RuntimeExtensionRegistry:
++    """Validate, own, and invoke runtime extensions for one trainer."""
++
++    def __init__(
++        self,
++        *,
++        capabilities: Iterable[RuntimeCapability],
++        run_id: str | None = None,
++    ) -> None:
++        self.context = RuntimeExtensionContext(
++            run_id=run_id or uuid.uuid4().hex,
++            api_version=RUNTIME_EXTENSION_API_VERSION,
++            capabilities=frozenset(capabilities),
++        )
++        self.events = RuntimeEventBus()
++        self._extensions: dict[str, RuntimeExtension] = {}
++        self._unsubscribe: dict[str, Callable[[], None]] = {}
++        self._lock = threading.RLock()
++
++    def __bool__(self) -> bool:
++        """Return whether at least one extension is currently registered."""
++        with self._lock:
++            return bool(self._extensions)
++
++    def register(self, extension: RuntimeExtension) -> RuntimeExtensionRegistration:
++        """Register one consumer after validating its identity and capabilities."""
++        name = extension.name.strip()
++        if not name:
++            raise ValueError("runtime extension name must be non-empty")
++        if extension.api_version != self.context.api_version:
++            raise ValueError(
++                f"runtime extension {name!r} requires API version {extension.api_version}, "
++                f"but the trainer provides {self.context.api_version}"
++            )
++        required = frozenset(extension.required_capabilities)
++        missing = required - self.context.capabilities
++        if missing:
++            values = ", ".join(sorted(capability.value for capability in missing))
++            raise ValueError(f"runtime extension {name!r} requires unavailable capabilities: {values}")
++
++        with self._lock:
++            if name in self._extensions:
++                raise ValueError(f"runtime extension {name!r} is already registered")
++            self._extensions[name] = extension
++            if RuntimeCapability.EVENTS in required:
++                self._unsubscribe[name] = self.events.subscribe(
++                    "*", lambda event, consumer=extension: consumer.on_event(self.context, event)
++                )
++        return RuntimeExtensionRegistration(self, name)
++
++    def reach(self, safe_point: SafePoint) -> None:
++        """Invoke registered safe-point consumers in registration order."""
++        with self._lock:
++            extensions = tuple(self._extensions.values())
++        for extension in extensions:
++            if RuntimeCapability.SAFE_POINTS not in frozenset(extension.required_capabilities):
++                continue
++            decision = extension.on_safe_point(self.context, safe_point) or SafePointDecision.CONTINUE
++            if decision is SafePointDecision.RESTART_REQUIRED:
++                raise RuntimeExtensionRestartRequired(
++                    f"runtime extension {extension.name!r} requested restart at {safe_point.value}"
++                )
++            if decision is not SafePointDecision.CONTINUE:
++                raise ValueError(f"runtime extension {extension.name!r} returned invalid decision {decision!r}")
++
++    def publish(self, topic: str, **payload: Any) -> RuntimeEvent:
++        """Create and synchronously publish an event."""
++        event = RuntimeEvent(topic=topic, payload=payload)
++        self.events.publish(event)
++        return event
++
++    def close(self) -> None:
++        """Close all registrations."""
++        with self._lock:
++            names = tuple(self._extensions)
++        for name in names:
++            self._unregister(name)
++
++    def _unregister(self, name: str) -> None:
++        with self._lock:
++            unsubscribe = self._unsubscribe.pop(name, None)
++            self._extensions.pop(name, None)
++        if unsubscribe is not None:
++            unsubscribe()
+-- 
+2.55.0

@@ -1,0 +1,379 @@
+From da29c4258cd5cd40f498688f63adbd14f3f44e65 Mon Sep 17 00:00:00 2001
+From: "yueming.wk" <yueming.wk@alibaba-inc.com>
+Date: Wed, 2 Dec 2026 16:28:14 +0800
+Subject: [PATCH] Add external FSDP checkpoint manager and state I/O hooks
+
+Preserve native checkpoint defaults while allowing recipe-owned staged storage implementations. Add CPU selection and native-format regression coverage.
+
+Co-authored-by: OpenAI Codex <noreply@openai.com>
+---
+ docs/advance/runtime_extension_hooks.md       | 18 ++++-
+ .../test_fsdp_checkpoint_factory_on_cpu.py    | 65 +++++++++++++++++++
+ .../_generated_ppo_megatron_trainer.yaml      |  4 ++
+ .../_generated_ppo_torchtitan_trainer.yaml    |  4 ++
+ .../config/_generated_ppo_trainer.yaml        |  4 ++
+ .../config/_generated_ppo_veomni_trainer.yaml |  4 ++
+ verl/trainer/config/actor/actor.yaml          |  4 ++
+ verl/trainer/config/config.py                 |  6 +-
+ verl/trainer/config/critic/critic.yaml        |  4 ++
+ .../checkpoint/fsdp_checkpoint_manager.py     | 32 +++++++--
+ verl/workers/engine/fsdp/transformer_impl.py  |  4 +-
+ 11 files changed, 139 insertions(+), 10 deletions(-)
+ create mode 100644 tests/utils/ckpt/test_fsdp_checkpoint_factory_on_cpu.py
+
+diff --git a/docs/advance/runtime_extension_hooks.md b/docs/advance/runtime_extension_hooks.md
+index c06e4c5f..acf6478b 100644
+--- a/docs/advance/runtime_extension_hooks.md
++++ b/docs/advance/runtime_extension_hooks.md
+@@ -1,6 +1,6 @@
+ # Proposal: runtime extension hooks for external controllers
+ 
+-Last updated: 11/02/2026
++Last updated: 12/02/2026
+ 
+ ## Motivation
+ 
+@@ -90,3 +90,19 @@ VeRL owns the extension registry, capability authorization, framework topology,
+ - Recovery runs while the trainer is waiting for samples.
+ - Unknown mutation outcomes retain ownership and are reconciled by operation ID.
+ - Recovery policy outside the VeRL adapter imports no Ray, vLLM, or trainer implementation.
++
++## External FSDP checkpoint I/O
++
++The FSDP engine selects its training checkpoint manager using
++`actor_rollout_ref.actor.checkpoint.manager_class` (or the critic's checkpoint
++configuration). The default `null` preserves native `FSDPCheckpointManager` and
++its `torch.save` / `torch.load` format. An external class must subclass that manager;
++`manager_options` carries options owned and validated by the implementation.
++
++Subclasses can override `_save_state_dict(state_dict, path)` and
++`_load_state_dict(path)` while retaining the upstream distributed capture, barriers,
++optimizer restore, RNG restore and model metadata logic. The factory does not add
++asynchronous durability or a new storage format itself. An asynchronous writer must
++own immutable staged tensors before returning, and coordinate all rank completions
++with the trainer's existing checkpoint callback before publishing a recovery pointer.
++Retention must preserve any objects referenced by remaining snapshots.
+diff --git a/tests/utils/ckpt/test_fsdp_checkpoint_factory_on_cpu.py b/tests/utils/ckpt/test_fsdp_checkpoint_factory_on_cpu.py
+new file mode 100644
+index 00000000..ff545a94
+--- /dev/null
++++ b/tests/utils/ckpt/test_fsdp_checkpoint_factory_on_cpu.py
+@@ -0,0 +1,65 @@
++# Copyright 2026 Individual Contributor
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""External FSDP manager selection preserves native defaults and serialization."""
++
++import pytest
++import torch
++from omegaconf import OmegaConf
++
++from verl.trainer.config import CheckpointConfig
++from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager, create_fsdp_checkpoint_manager
++
++
++class ExternalManager(FSDPCheckpointManager):
++    def __init__(self, **kwargs):
++        self.options = kwargs["checkpoint_config"].get("manager_options")
++        self.model = kwargs["model"]
++
++
++@pytest.mark.parametrize("config", [None, CheckpointConfig(), OmegaConf.create({"manager_class": None})])
++def test_unset_manager_retains_default(monkeypatch, config):
++    calls = []
++    monkeypatch.setattr(FSDPCheckpointManager, "__init__", lambda self, **kwargs: calls.append(kwargs))
++    model = object()
++    manager = create_fsdp_checkpoint_manager(model=model, checkpoint_config=config)
++    assert type(manager) is FSDPCheckpointManager
++    assert calls == [{"model": model, "checkpoint_config": config}]
++
++
++@pytest.mark.parametrize("structured", [False, True])
++def test_external_manager_receives_config_and_model(structured):
++    fields = {"manager_class": f"{__name__}.ExternalManager", "manager_options": {"block_bytes": 65536}}
++    config = CheckpointConfig(**fields) if structured else OmegaConf.create(fields)
++    model = object()
++    manager = create_fsdp_checkpoint_manager(model=model, checkpoint_config=config)
++    assert isinstance(manager, ExternalManager)
++    assert manager.model is model
++    assert manager.options["block_bytes"] == 65536
++
++
++def test_unrelated_external_class_is_rejected():
++    with pytest.raises(TypeError, match="must extend"):
++        create_fsdp_checkpoint_manager(checkpoint_config={"manager_class": "builtins.dict"})
++
++
++def test_default_io_remains_native_torch_serialization(tmp_path):
++    manager = object.__new__(FSDPCheckpointManager)
++    path = tmp_path / "native.pt"
++    state = {"weight": torch.arange(16, dtype=torch.bfloat16), "step": 17}
++    manager._save_state_dict(state, path)
++    assert path.read_bytes().startswith(b"PK")
++    external_reader = torch.load(path, weights_only=False)
++    restored = manager._load_state_dict(path)
++    assert torch.equal(external_reader["weight"], restored["weight"])
++    assert restored["step"] == 17
+diff --git a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+index d179da5b..c000ec8a 100644
+--- a/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_megatron_trainer.yaml
+@@ -139,6 +139,8 @@ actor_rollout_ref:
+       - extra
+       load_contents: ${.save_contents}
+       async_save: false
++      manager_class: null
++      manager_options: {}
+       strict: true
+     use_fused_kernels: ${oc.select:actor_rollout_ref.model.use_fused_kernels,false}
+     profiler:
+@@ -670,6 +672,8 @@ critic:
+     - extra
+     load_contents: ${.save_contents}
+     async_save: false
++    manager_class: null
++    manager_options: {}
+   profiler:
+     _target_: verl.utils.profiler.ProfilerConfig
+     tool: ${oc.select:global_profiler.tool,null}
+diff --git a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+index 2ea9361d..36a387f3 100644
+--- a/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_torchtitan_trainer.yaml
+@@ -97,6 +97,8 @@ actor_rollout_ref:
+       - extra
+       load_contents: ${.save_contents}
+       async_save: false
++      manager_class: null
++      manager_options: {}
+       strict: true
+     use_fused_kernels: ${oc.select:actor_rollout_ref.model.use_fused_kernels,false}
+     profiler:
+@@ -585,6 +587,8 @@ critic:
+     - extra
+     load_contents: ${.save_contents}
+     async_save: false
++    manager_class: null
++    manager_options: {}
+   profiler:
+     _target_: verl.utils.profiler.ProfilerConfig
+     tool: ${oc.select:global_profiler.tool,null}
+diff --git a/verl/trainer/config/_generated_ppo_trainer.yaml b/verl/trainer/config/_generated_ppo_trainer.yaml
+index f462b40c..4a0a6ee9 100644
+--- a/verl/trainer/config/_generated_ppo_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_trainer.yaml
+@@ -109,6 +109,8 @@ actor_rollout_ref:
+       - extra
+       load_contents: ${.save_contents}
+       async_save: false
++      manager_class: null
++      manager_options: {}
+       strict: true
+     use_fused_kernels: ${oc.select:actor_rollout_ref.model.use_fused_kernels,false}
+     profiler:
+@@ -613,6 +615,8 @@ critic:
+     - extra
+     load_contents: ${.save_contents}
+     async_save: false
++    manager_class: null
++    manager_options: {}
+   profiler:
+     _target_: verl.utils.profiler.ProfilerConfig
+     tool: ${oc.select:global_profiler.tool,null}
+diff --git a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+index 42f26347..178464c5 100644
+--- a/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_veomni_trainer.yaml
+@@ -122,6 +122,8 @@ actor_rollout_ref:
+       - extra
+       load_contents: ${.save_contents}
+       async_save: false
++      manager_class: null
++      manager_options: {}
+       strict: true
+     use_fused_kernels: ${oc.select:actor_rollout_ref.model.use_fused_kernels,false}
+     profiler:
+@@ -645,6 +647,8 @@ critic:
+     - extra
+     load_contents: ${.save_contents}
+     async_save: false
++    manager_class: null
++    manager_options: {}
+   profiler:
+     _target_: verl.utils.profiler.ProfilerConfig
+     tool: ${oc.select:global_profiler.tool,null}
+diff --git a/verl/trainer/config/actor/actor.yaml b/verl/trainer/config/actor/actor.yaml
+index 22d5b9bc..a4a4c7b9 100644
+--- a/verl/trainer/config/actor/actor.yaml
++++ b/verl/trainer/config/actor/actor.yaml
+@@ -141,6 +141,10 @@ checkpoint:
+   # Whether to save checkpoints asynchronously. Only effective for Megatron as of now.
+   async_save: False
+ 
++  # Optional external training checkpoint manager (currently FSDP).
++  manager_class: null
++  manager_options: {}
++
+   # Whether to perform strict validation during weight export
+   strict: True
+ 
+diff --git a/verl/trainer/config/config.py b/verl/trainer/config/config.py
+index 5d882b44..4a2d938f 100644
+--- a/verl/trainer/config/config.py
++++ b/verl/trainer/config/config.py
+@@ -32,7 +32,9 @@ class CheckpointConfig(BaseConfig):
+         save_contents (list[str]): What to include in saved checkpoints.
+             Options: 'model', 'optimizer', 'extra', 'hf_model'.
+         load_contents (list[str]): Contents to load from checkpoint. Defaults to same as save_contents.
+-        async_save (bool): Whether to save checkpoints asynchronously. Only implemented for Megatron as of now.
++        async_save (bool): Whether to save asynchronously. Requires support from the selected manager.
++        manager_class (Optional[str]): External FSDP checkpoint manager class; None keeps the default.
++        manager_options (dict): Options owned and validated by the external manager.
+         strict (bool): Whether to perform strict validation during weight export
+         save_lora_only (bool): When True and the model has LoRA adapters, only
+             save LoRA adapter weights instead of the full model state dict.
+@@ -45,6 +47,8 @@ class CheckpointConfig(BaseConfig):
+     save_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
+     load_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
+     async_save: bool = False
++    manager_class: Optional[str] = None
++    manager_options: dict[str, Any] = field(default_factory=dict)
+     strict: bool = True
+     save_lora_only: bool = False
+ 
+diff --git a/verl/trainer/config/critic/critic.yaml b/verl/trainer/config/critic/critic.yaml
+index 2177daba..91a57b1c 100644
+--- a/verl/trainer/config/critic/critic.yaml
++++ b/verl/trainer/config/critic/critic.yaml
+@@ -83,6 +83,10 @@ checkpoint:
+   # Whether to save checkpoints asynchronously. Only effective for Megatron as of now.
+   async_save: False
+ 
++  # Optional external training checkpoint manager (currently FSDP).
++  manager_class: null
++  manager_options: {}
++
+ # profile the critic model in `update_critic`
+ profiler:
+ 
+diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+index a831527a..208b5da0 100644
+--- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -121,6 +121,14 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+         names = normalize_peft_param_name(dict.fromkeys(clean_tensor_name(name) for name in names))
+         return set(convert_weight_keys(names, unwrap_model))
+ 
++    def _save_state_dict(self, state_dict, path: str) -> None:
++        """Serialize one rank's state; subclasses may stage an immutable asynchronous save."""
++        torch.save(state_dict, path)
++
++    def _load_state_dict(self, path: str):
++        """Read one rank's state using the same format as its configured writer."""
++        return torch.load(path, weights_only=False)
++
+     def _get_dtype_preserved_names(self, unwrap_model: torch.nn.Module) -> set[str]:
+         """Tensors the forward uses in their stored dtype: buffers and params of mixed-precision-ignored modules."""
+         names = [name for name, _ in unwrap_model.named_buffers()]
+@@ -301,7 +309,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+             if self.should_load_model:
+                 remote_model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
+                 local_model_path = copy_to_local(remote_model_path)
+-                model_state_dict = torch.load(local_model_path, weights_only=False)
++                model_state_dict = self._load_state_dict(local_model_path)
+                 if self.is_lora_only_state_dict(model_state_dict):
+                     result = self.model.load_state_dict(model_state_dict, strict=False)
+                     if result is not None and result.unexpected_keys:
+@@ -321,7 +329,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+             if self.should_load_optimizer:
+                 remote_optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
+                 local_optim_path = copy_to_local(remote_optim_path)
+-                optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
++                optimizer_state_dict = self._load_state_dict(local_optim_path)
+                 optimizer_state_dict = self._backfill_optimizer_state(optimizer_state_dict)
+                 self.optimizer.load_state_dict(optimizer_state_dict)
+                 log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
+@@ -331,7 +339,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                 local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt"
+             )
+             local_extra_state_path = copy_to_local(remote_extra_state_path)
+-            extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
++            extra_state_dict = self._load_state_dict(local_extra_state_path)
+             # recover random state
+             if "rng" in extra_state_dict:
+                 # 'rng' may not exist for backward compatibility
+@@ -433,12 +441,12 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                             logger=logger,
+                             log_only_rank_0=True,
+                         )
+-                    torch.save(model_state_dict, model_path)
++                    self._save_state_dict(model_state_dict, model_path)
+                     log_with_rank(f"Saved model to {os.path.abspath(model_path)}", rank=self.rank, logger=logger)
+ 
+                 if self.should_save_optimizer:
+                     optimizer_state_dict = self.optimizer.state_dict()
+-                    torch.save(optimizer_state_dict, optim_path)
++                    self._save_state_dict(optimizer_state_dict, optim_path)
+                     log_with_rank(f"Saved optim to {os.path.abspath(optim_path)}", rank=self.rank, logger=logger)
+ 
+                 if self.should_save_extra:
+@@ -447,7 +455,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+                         "lr_scheduler": lr_scheduler_state_dict,
+                         "rng": self.get_rng_state(),
+                     }
+-                    torch.save(extra_state_dict, extra_path)
++                    self._save_state_dict(extra_state_dict, extra_path)
+                     log_with_rank(f"Saved extra_state to {os.path.abspath(extra_path)}", rank=self.rank, logger=logger)
+ 
+         if self.rank == 0:
+@@ -516,3 +524,15 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+ 
+         if self.rank == 0:
+             self.register_checkpoint(local_path, max_ckpt_to_keep)
++
++
++def create_fsdp_checkpoint_manager(**kwargs):
++    """Select an optional external FSDP manager without changing the default format."""
++    from verl.utils.import_utils import load_class_from_fqn
++
++    config = kwargs.get("checkpoint_config")
++    fqn = config.get("manager_class") if config is not None else None
++    manager_cls = load_class_from_fqn(fqn, "FSDPCheckpointManager") if fqn else FSDPCheckpointManager
++    if not isinstance(manager_cls, type) or not issubclass(manager_cls, FSDPCheckpointManager):
++        raise TypeError("checkpoint.manager_class must extend FSDPCheckpointManager")
++    return manager_cls(**kwargs)
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index 8e99193f..89095877 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -35,7 +35,7 @@ from verl.models.transformers.monkey_patch import apply_monkey_patch
+ from verl.trainer.config import CheckpointConfig
+ from verl.utils import tensordict_utils as tu
+ from verl.utils.activation_offload import enable_activation_offloading
+-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
++from verl.utils.checkpoint.fsdp_checkpoint_manager import create_fsdp_checkpoint_manager
+ from verl.utils.dataset.dataset_utils import DatasetPadMode
+ from verl.utils.debug import log_gpu_memory_usage
+ from verl.utils.device import get_device_id, get_device_name
+@@ -229,7 +229,7 @@ class FSDPEngine(BaseEngine):
+         # This is used to import external_lib into the huggingface systems
+         self._build_model_optimizer()
+ 
+-        self.checkpoint_manager = FSDPCheckpointManager(
++        self.checkpoint_manager = create_fsdp_checkpoint_manager(
+             model=self.module,
+             optimizer=self.optimizer,
+             lr_scheduler=self.lr_scheduler,
+-- 
+2.55.0
+

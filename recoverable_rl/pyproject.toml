@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recoverable-rl"
+version = "0.1.0"
+description = "Recipe-owned NVIDIA rollout, remote agent and recovery extensions for verl V1"
+requires-python = ">=3.12,<3.13"
+dependencies = ["httpx>=0.28,<0.30", "fastapi>=0.115,<1", "uvicorn>=0.30,<1", "filelock>=3.16,<5", "hydra-core>=1.3,<2", "pydantic>=2.10,<3"]
+
+[project.optional-dependencies]
+dataset = ["datasets>=3,<5"]
+oss = ["oss2==2.19.1", "alibabacloud-credentials==1.0.12"]
+modelexpress = ["modelexpress==0.8.0"]
+test = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.12,<1", "openai==2.54.0"]
+
+[project.scripts]
+recoverable-rl = "recoverable_rl.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+recoverable_rl = ["configs/*.yaml"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

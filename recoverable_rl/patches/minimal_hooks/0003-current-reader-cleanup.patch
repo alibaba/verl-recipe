@@ -1,0 +1,94 @@
+From 18bc73fde099e7c96b272d19c1f67a178f578f7d Mon Sep 17 00:00:00 2001
+From: "yueming.wk" <yueming.wk@alibaba-inc.com>
+Date: Tue, 1 Dec 2026 19:56:08 +0800
+Subject: [PATCH] [trainer] preserve current V1 reader cleanup with backported
+ hooks
+
+Retain the upstream custom reader cleanup on every fit exit, with or without extensions. Adapt the poll interval equivalence test to the deliberately different built-in runtime observer.
+
+Co-authored-by: OpenAI Codex <codex@openai.com>
+---
+ .../ppo/v1/test_trainer_base_on_cpu.py        | 33 +++++++++++++++++--
+ verl/trainer/ppo/v1/trainer_base.py           |  9 +++--
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
+index 5de0958a..7889b67c 100644
+--- a/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
++++ b/tests/trainer/ppo/v1/test_trainer_base_on_cpu.py
+@@ -45,6 +45,7 @@ class _CustomSampler:
+ 
+ def _trainer_without_extensions() -> _StubTrainer:
+     trainer = _StubTrainer.__new__(_StubTrainer)
++    trainer.config = OmegaConf.create({"data": {}})
+     trainer.runtime_extensions = RuntimeExtensionRegistry(
+         capabilities=(RuntimeCapability.EVENTS, RuntimeCapability.SAFE_POINTS)
+     )
+@@ -72,6 +73,30 @@ def test_fit_without_extensions_preserves_original_exception():
+     assert raised.value is error
+ 
+ 
++@pytest.mark.parametrize("fails", [False, True])
++@pytest.mark.parametrize("with_extension", [False, True])
++def test_runtime_hooks_preserve_custom_reader_cleanup(fails, with_extension):
++    """Backported hooks must retain the newer upstream fit cleanup on every exit."""
++    trainer = _trainer_without_extensions()
++    trainer.close_dataloaders = MagicMock()
++    if with_extension:
++        trainer.register_runtime_extension(
++            SimpleNamespace(
++                name="cleanup-observer",
++                api_version=1,
++                required_capabilities=(RuntimeCapability.EVENTS,),
++                on_event=MagicMock(),
++            )
++        )
++    trainer._fit = MagicMock(side_effect=ValueError("body failed") if fails else None)
++    if fails:
++        with pytest.raises(ValueError, match="body failed"):
++            trainer.fit(object())
++    else:
++        trainer.fit(object())
++    trainer.close_dataloaders.assert_called_once()
++
++
+ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync") -> _StubTrainer:
+     trainer = _StubTrainer.__new__(_StubTrainer)
+     trainer.trainer_mode = trainer_mode
+@@ -204,8 +229,12 @@ def test_configured_poll_interval_matches_a_custom_subclass_that_sets_it():
+ 
+     assert type(built_in) is ReplayBufferAsync
+     assert built_in.poll_interval == subclass.poll_interval == 0.1
+-    state = {k: v for k, v in vars(built_in).items() if k != "refill_fn"}
+-    assert state == {k: v for k, v in vars(subclass).items() if k != "refill_fn"}
++    # Built-in polling reports runtime safe points; custom samplers own their callbacks.
++    excluded = {"refill_fn", "wait_observer"}
++    state = {k: v for k, v in vars(built_in).items() if k not in excluded}
++    assert state == {k: v for k, v in vars(subclass).items() if k not in excluded}
++    assert built_in.wait_observer == configured._on_sample_wait
++    assert subclass.wait_observer is None
+ 
+ 
+ def test_builtin_filter_groups_uses_default_inflight_limit():
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 5114c5d0..668b0d3e 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -470,9 +470,12 @@ class PPOTrainer(ABC):
+ 
+     def fit(self, agent_loop_manager: AgentLoopManager):
+         """Run training while notifying registered runtime extensions."""
+-        if not self.runtime_extensions:
+-            return self._fit(agent_loop_manager)
+-        return self.runtime_extensions.run_fit_lifecycle(lambda: self._fit(agent_loop_manager))
++        try:
++            if not self.runtime_extensions:
++                return self._fit(agent_loop_manager)
++            return self.runtime_extensions.run_fit_lifecycle(lambda: self._fit(agent_loop_manager))
++        finally:
++            self.close_dataloaders()
+ 
+     def _fit(self, agent_loop_manager: AgentLoopManager):
+         """Run the training loop; fit owns custom reader cleanup."""
+-- 
+2.55.0

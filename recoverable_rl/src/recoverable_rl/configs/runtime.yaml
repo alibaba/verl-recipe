@@ -1,0 +1,72 @@
+defaults:
+  - ppo_trainer
+  - _self_
+
+algorithm:
+  adv_estimator: grpo
+
+actor_rollout_ref:
+  hybrid_engine: false
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: ${data.train_batch_size}
+    fsdp_config:
+      strategy: fsdp2
+      model_dtype: bfloat16
+    checkpoint:
+      save_contents: [model, optimizer, extra]
+  ref:
+    fsdp_config:
+      strategy: fsdp2
+      model_dtype: bfloat16
+  rollout:
+    name: recoverable_rl
+    mode: async
+    nnodes: 1
+    n_gpus_per_node: 1
+    calculate_log_probs: true
+    agent:
+      default_agent_loop: recoverable_rl_remote_agent
+    checkpoint_manager_class: recoverable_rl.transfer.RecoverableCheckpointManager
+    checkpoint_engine:
+      backend: nccl
+      engine_kwargs:
+        nccl:
+          rebuild_group: true
+    custom:
+      recoverable_rl:
+        run_id: ${oc.env:RECOVERABLE_RL_RUN_ID}
+        state_dir: ${oc.env:RECOVERABLE_RL_STATE_DIR}
+        harbor_url: ${oc.env:HARBOR_SERVER_URL}
+        agent_name: ${oc.env:REMOTE_AGENT_NAME}
+        model_manifest: null
+        modelexpress:
+          enabled: false
+          model_uri: null
+          log_level: INFO
+        incremental_checkpoint:
+          enabled: false
+          async_save: true
+          chunk_bytes: 4194304
+          max_depth: 8
+          full_every: 16
+          save_timeout: 600
+        model_cache_root: /var/cache/recoverable-rl/models
+        task_pools: {}
+        environment_kwargs: {}
+        agent_kwargs: {}
+        transport_timeout: null
+        rollout_recovery: false
+
+trainer:
+  device: cuda
+  default_local_dir: ${oc.env:RECOVERABLE_RL_CHECKPOINT_DIR}
+  checkpoint_callback_class: recoverable_rl.checkpoint.DurableCheckpointCallback
+  max_actor_ckpt_to_keep: 2
+  del_local_ckpt_after_load: false
+  v1:
+    trainer_mode: separate_async
+    separate_async:
+      parameter_sync_step: 1
+      hybrid_rollout:
+        enable_switch: false

@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7
+# Preserve the vendor Torch/vLLM/PCCL ABI and inherited entrypoint.
+# Supply a digest-pinned vendor image with its matching Torch/vLLM/PCCL ABI.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG VERL_COMMIT
+ARG RECIPE_COMMIT
+ARG VERL_REPO=https://github.com/verl-project/verl
+ARG RECIPE_REPO=https://github.com/alibaba/verl-recipe
+ARG WITH_MODELEXPRESS=0
+LABEL org.opencontainers.image.source="${RECIPE_REPO}" \
+      io.verl.recoverable_rl.core.repository="${VERL_REPO}" \
+      io.verl.recoverable_rl.recipe.repository="${RECIPE_REPO}" \
+      io.verl.recoverable_rl.core.commit="${VERL_COMMIT}" \
+      io.verl.recoverable_rl.recipe.commit="${RECIPE_COMMIT}" \
+      io.verl.recoverable_rl.device="ppu"
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    PYTHONPATH="/workspace/verl:${PYTHONPATH}" \
+    RECOVERABLE_RL_DEVICE=ppu \
+    VERL_USE_EXTERNAL_MODULES=recoverable_rl.register_agent
+COPY verl-src/ /workspace/verl/
+COPY recipe/recoverable_rl/ /opt/recoverable_rl/
+WORKDIR /workspace/verl
+RUN if ! python -c 'from importlib.metadata import version; assert version("cupy") == "13.6.0+v0.1.0.ppu2.2.0"'; then \
+    curl -fL --retry 3 \
+      'https://pkg.flytiger-eco.com/artifactory/pypi_generic/cupy/13.6.0+v0.1.0.ppu2.2.0/cupy-13.6.0+cu130ubuntu2404ce-cp312-cp312-linux_x86_64.whl' \
+      -o /tmp/cupy-13.6.0+v0.1.0.ppu2.2.0-cp312-cp312-linux_x86_64.whl \
+    && echo '9d036bf624a54bd564d730097483307d58afee548f2be1aa91008fc1da2a7145  /tmp/cupy-13.6.0+v0.1.0.ppu2.2.0-cp312-cp312-linux_x86_64.whl' | sha256sum -c - \
+    && python -m pip install --no-cache-dir --no-deps /tmp/cupy-13.6.0+v0.1.0.ppu2.2.0-cp312-cp312-linux_x86_64.whl \
+    && rm /tmp/cupy-13.6.0+v0.1.0.ppu2.2.0-cp312-cp312-linux_x86_64.whl; fi
+RUN test "${WITH_MODELEXPRESS}" = 0 \
+    && test -n "${VERL_COMMIT}" && test -n "${RECIPE_COMMIT}" \
+    && python /opt/recoverable_rl/scripts/check_vendor_image.py snapshot \
+    && python -m pip install --no-cache-dir --no-deps uv==0.12.9 \
+    && uv --no-config pip install --system --no-cache \
+         -c /opt/recoverable-rl-vendor-constraints.txt \
+         -r /opt/recoverable_rl/ppu-requirements.txt \
+         -r /opt/recoverable_rl/runtime-requirements.txt \
+    && uv --no-config pip install --system --no-deps --no-build-isolation \
+         /workspace/verl /opt/recoverable_rl \
+    && python /opt/recoverable_rl/scripts/check_vendor_image.py smoke \
+    && python -m pip freeze > /opt/recoverable-rl-freeze.txt
+CMD ["recoverable-rl", "--help"]

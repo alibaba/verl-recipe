@@ -1,0 +1,19 @@
+# Framework additions only; accelerator packages are constrained to the vendor image.
+ray[default]==2.60.1
+TransferQueue==0.1.12
+tensordict==0.10.0
+torchdata==0.11.0
+codetiming==1.4.0
+pylatexenc==2.10
+peft==0.18.0
+tensorboard==2.20.0
+datasets==4.8.5
+pyarrow==21.0.0
+wandb==0.22.2
+pyvers==0.1.0
+msgspec==0.19.0
+cachetools==5.5.2
+einops==0.8.1
+fastrlock==0.8.3
+# Packed Qwen3.5/Qwen3.6 linear attention and SP context primitives.
+fla-core==0.6.0

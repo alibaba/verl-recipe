@@ -1,0 +1,5 @@
+upstream_backports/0001-runtime-extension-hooks.patch
+upstream_backports/0002-runtime-lifecycle.patch
+minimal_hooks/0003-current-reader-cleanup.patch
+minimal_hooks/0004-checkpoint-manager-factory.patch
+minimal_hooks/0005-fsdp-checkpoint-io.patch

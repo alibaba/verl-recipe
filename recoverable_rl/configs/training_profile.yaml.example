@@ -1,0 +1,43 @@
+# Fill the required values for the real model, data, resources and selected task pools.
+hydra:
+  searchpath:
+    - pkg://recoverable_rl.configs
+    - pkg://verl.trainer.config
+
+defaults:
+  - runtime
+  - _self_
+
+data:
+  train_files: ???
+  val_files: ???
+  train_batch_size: ???
+
+actor_rollout_ref:
+  model:
+    path: ???
+  rollout:
+    n: ???
+    nnodes: ???
+    n_gpus_per_node: ???
+    tensor_model_parallel_size: ???
+    prompt_length: ???
+    response_length: ???
+    custom:
+      recoverable_rl:
+        task_pools: ???
+        model_manifest: null
+        # The per-attempt local Gateway does not require a cloud-provider key.
+        agent_kwargs:
+          extra_env:
+            OPENAI_API_KEY: EMPTY
+
+trainer:
+  nnodes: ???
+  n_gpus_per_node: ???
+  save_freq: ???
+  total_training_steps: ???
+
+ray_kwargs:
+  ray_init:
+    address: auto

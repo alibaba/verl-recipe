@@ -1,0 +1,144 @@
+From 59d63ab7f938f6861a2014a6fce7ac738dcc5ac9 Mon Sep 17 00:00:00 2001
+From: "yueming.wk" <yueming.wk@alibaba-inc.com>
+Date: Tue, 1 Dec 2026 19:57:32 +0800
+Subject: [PATCH] [trainer] honor custom checkpoint managers in V1 worker setup
+
+Use the existing rollout.checkpoint_manager_class in both hybrid and standalone V1 constructors. Preserve the default manager when unset and exercise actual separate-async setup with a plugin class.
+
+Co-authored-by: OpenAI Codex <codex@openai.com>
+---
+ ...est_checkpoint_manager_selection_on_cpu.py | 70 +++++++++++++++++++
+ verl/trainer/ppo/v1/trainer_base.py           |  8 ++-
+ verl/trainer/ppo/v1/trainer_separate_async.py |  7 +-
+ 3 files changed, 82 insertions(+), 3 deletions(-)
+ create mode 100644 tests/trainer/ppo/v1/test_checkpoint_manager_selection_on_cpu.py
+
+diff --git a/tests/trainer/ppo/v1/test_checkpoint_manager_selection_on_cpu.py b/tests/trainer/ppo/v1/test_checkpoint_manager_selection_on_cpu.py
+new file mode 100644
+index 00000000..2b016556
+--- /dev/null
++++ b/tests/trainer/ppo/v1/test_checkpoint_manager_selection_on_cpu.py
+@@ -0,0 +1,70 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Exercise the real separate-async setup's custom checkpoint-manager selection."""
++
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++from omegaconf import OmegaConf
++
++from verl.trainer.ppo.v1 import trainer_separate_async as module
++
++
++class CustomManager:
++    """A lightweight plugin with the manager constructor contract."""
++
++    def __init__(self, config, actor_wg, replicas):
++        self.config, self.actor_wg, self.replicas = config, actor_wg, replicas
++
++
++@pytest.mark.parametrize("custom", [False, True])
++def test_standalone_manager_honors_configured_class(monkeypatch, custom):
++    """The custom class is actually instantiated; the unset path retains the default."""
++    trainer = module.PPOTrainerSeparateAsync.__new__(module.PPOTrainerSeparateAsync)
++    fqn = f"{__name__}.CustomManager" if custom else None
++    trainer.config = OmegaConf.create(
++        {
++            "actor_rollout_ref": {
++                "rollout": {
++                    "checkpoint_manager_class": fqn,
++                    "checkpoint_engine": {"_target_": "verl.workers.config.CheckpointEngineConfig", "backend": "nccl"},
++                    "prometheus": {"enable": False},
++                }
++            }
++        }
++    )
++    trainer._enable_hybrid_replicas = False
++    trainer.llm_server_manager = SimpleNamespace(rollout_replicas=[])
++    trainer.actor_rollout_wg = object()
++    replicas = [object()]
++    monkeypatch.setattr(module.PPOTrainer, "_setup", lambda self: None)
++    monkeypatch.setattr(
++        module.LLMServerManager, "create", lambda **kwargs: SimpleNamespace(get_replicas=lambda: replicas)
++    )
++    default_manager = MagicMock()
++    monkeypatch.setattr(module, "CheckpointEngineManager", default_manager)
++
++    trainer._setup()
++
++    if custom:
++        assert isinstance(trainer.standalone_checkpoint_manager, CustomManager)
++        assert trainer.standalone_checkpoint_manager.actor_wg is trainer.actor_rollout_wg
++        assert trainer.standalone_checkpoint_manager.replicas is replicas
++        assert trainer.standalone_checkpoint_manager.config.backend == "nccl"
++        default_manager.assert_not_called()
++    else:
++        default_manager.assert_called_once()
++        assert trainer.standalone_checkpoint_manager is default_manager.return_value
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 668b0d3e..f3bec3d1 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -94,7 +94,7 @@ from verl.utils.dataset.dataloader import (
+ from verl.utils.dataset.rl_dataset import collate_fn
+ from verl.utils.debug import marked_timer
+ from verl.utils.debug.metrics import calculate_debug_metrics
+-from verl.utils.import_utils import load_extern_type
++from verl.utils.import_utils import load_class_from_fqn, load_extern_type
+ from verl.utils.metric import reduce_metrics
+ from verl.utils.py_functional import rename_dict
+ from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
+@@ -439,7 +439,11 @@ class PPOTrainer(ABC):
+         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+         if checkpoint_engine_config.backend != "vllm_ipc":
+             checkpoint_engine_config.backend = "naive"
+-        self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
++        manager_fqn = self.config.actor_rollout_ref.rollout.get("checkpoint_manager_class")
++        manager_cls = (
++            load_class_from_fqn(manager_fqn, "CheckpointEngineManager") if manager_fqn else CheckpointEngineManager
++        )
++        self.checkpoint_manager: CheckpointEngineManager = manager_cls(
+             config=checkpoint_engine_config,
+             actor_wg=self.actor_rollout_wg,
+             replicas=self.llm_server_manager.get_replicas(),
+diff --git a/verl/trainer/ppo/v1/trainer_separate_async.py b/verl/trainer/ppo/v1/trainer_separate_async.py
+index 19831c97..9fc1c8cc 100644
+--- a/verl/trainer/ppo/v1/trainer_separate_async.py
++++ b/verl/trainer/ppo/v1/trainer_separate_async.py
+@@ -30,6 +30,7 @@ from verl.trainer.ppo.utils import Role, need_reward_model
+ from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
+ from verl.utils.config import omega_conf_to_dataclass
+ from verl.utils.debug import marked_timer
++from verl.utils.import_utils import load_class_from_fqn
+ from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
+ from verl.workers.rollout.utils import update_prometheus_config
+ 
+@@ -177,7 +178,11 @@ class PPOTrainerSeparateAsync(PPOTrainer):
+ 
+         # create checkpoint engine manager for trainer and standalone rollout
+         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+-        self.standalone_checkpoint_manager = CheckpointEngineManager(
++        manager_fqn = rollout_config.get("checkpoint_manager_class")
++        manager_cls = (
++            load_class_from_fqn(manager_fqn, "CheckpointEngineManager") if manager_fqn else CheckpointEngineManager
++        )
++        self.standalone_checkpoint_manager = manager_cls(
+             config=checkpoint_engine_config,
+             actor_wg=self.actor_rollout_wg,
+             replicas=self.standalone_server_manager.get_replicas(),
+-- 
+2.55.0
